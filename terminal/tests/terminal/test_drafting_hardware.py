@@ -430,5 +430,49 @@ class TheTerminalStep(unittest.TestCase):
         self.assertEqual(en["df12"].replace("{0}", "1.2"), "Choosing DFlash2 downloads its drafter: about 1.2 GB, once.")
 
 
+class Qwen4Dflash2OnHip(unittest.TestCase):
+    """The Qwen4 gate was CUDA-only before the HIP engines carried the Qwen4 DF2P loader (the policy's "Never on
+    AMD" predates the port docs/RX7900XTX.md benchmarks on gfx1100 with this very binary). A HIP build whose binary
+    reports the capability keeps its drafter; a build without it, or no binary to inspect, keeps the policy.
+    Measured on RX 7900 XTX gfx1100, 2026-12-09: DFlash2 Q8 decode 140 -> 198 tok/s (+41%), prefill unchanged,
+    verify path exact."""
+
+    def _cfg(self, exe="/d/strata"):
+        return {"model_name": "qwen4-35b-a3b-exl3-4.5bpw", "drafting": "dflash2", "exe": exe,
+                "args": ["--pack", "/d/packs/p", "--native", "/d/m.gguf", "--draft", "dflash2",
+                         "--draft-model", "/d/df2/dflash2-qwen4-q8.pack", "--draft-tap", "block-input",
+                         "--draft-fallback", "none", "--spec", "6", "--draft-conf", "0.4"],
+                "dflash2": {"pack": "/d/df2/dflash2-qwen4-q8.pack"}}
+
+    def test_hip_with_the_capability_keeps_the_drafter(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with serving_dflash2(), mock.patch.object(drafting, "engine_reads_qwen4_dflash2", return_value=True), \
+                mock.patch.object(drafting, "engine_form", return_value=drafting.FORM_FILE):
+            c = self._cfg()
+            d = drafting.apply(c, klass="other", data_dir=tmp.name, backend="hip", archs=["gfx1100"], engine="/d/strata")
+            self.assertEqual(d.drafter, "dflash2", d.note)
+            self.assertIn("--draft", c["args"], "the drafter flags survive the gate")
+            self.assertEqual(c["args"][c["args"].index("--draft") + 1], "dflash2")
+
+    def test_hip_without_the_capability_still_strips(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with serving_dflash2(), mock.patch.object(drafting, "engine_reads_qwen4_dflash2", return_value=False):
+            c = self._cfg()
+            d = drafting.apply(c, klass="other", data_dir=tmp.name, backend="hip", archs=["gfx1100"], engine="/d/strata")
+            self.assertNotIn("--draft", c["args"], "no DF2P loader in the binary: the CUDA-only policy stands")
+            self.assertEqual(d.note, drafting.NOT_THIS_CARD)
+
+    def test_the_support_matrix_follows_the_engine(self):
+        name = "qwen4-35b-a3b-exl3-4.5bpw"
+        with mock.patch.object(drafting, "engine_reads_qwen4_dflash2", return_value=True):
+            self.assertTrue(drafting.qwen4_hardware_support("hip", ["gfx1100"], name, engine="/d/strata").can_run)
+        with mock.patch.object(drafting, "engine_reads_qwen4_dflash2", return_value=False):
+            self.assertFalse(drafting.qwen4_hardware_support("hip", ["gfx1100"], name, engine="/d/strata").can_run)
+            self.assertFalse(drafting.qwen4_hardware_support("hip", ["gfx1100"], name, engine=None).can_run,
+                             "no binary to inspect: the CUDA-only policy stands")
+
+
 if __name__ == "__main__":
     unittest.main()

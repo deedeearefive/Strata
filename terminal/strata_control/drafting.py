@@ -960,8 +960,9 @@ def qwen4_sm_number(archs: Any) -> int | None:
 
 
 def qwen4_cuda_arch_ok(backend: str | None, archs: Any = None) -> bool:
-    """Qwen4 DFlash2 is offered and run on NVIDIA CUDA sm_75+ only (Turing, Ampere, Ada, Hopper, Blackwell, DGX Spark).
-    Never on AMD (hip), Apple (metal), Intel (sycl), or pre-Turing NVIDIA (sm_70 V100 / Pascal)."""
+    """Qwen4 DFlash2 is offered and run on NVIDIA CUDA sm_75+ (Turing, Ampere, Ada, Hopper, Blackwell, DGX Spark).
+    Never on Apple (metal), Intel (sycl), or pre-Turing NVIDIA (sm_70 V100 / Pascal). The one AMD exception is
+    qwen4_hip_engine_ok: a HIP engine binary that carries the Qwen4 DF2P loader runs it too."""
     if str(backend or "").strip().lower() != "cuda":
         return False
     first = first_arch(archs)
@@ -969,6 +970,17 @@ def qwen4_cuda_arch_ok(backend: str | None, archs: Any = None) -> bool:
         return True
     sm = qwen4_sm_number(archs)
     return sm is not None and sm >= 75
+
+
+def qwen4_hip_engine_ok(backend: str | None, engine: str | os.PathLike[str] | None, *, strata_tier: bool = False) -> bool:
+    """The CUDA-only policy's one exception: a HIP engine binary that carries the Qwen4 DF2P support itself
+    (--draft-tap and the 512-wide "GEMM tiles" loader; engine_reads_qwen4_dflash2). The policy predates the HIP
+    port and silently stripped the drafter flags on AMD builds that do support it: RX 7900 XTX gfx1100,
+    2026-12-09, DFlash2 Q8 decode 140 -> 198 tok/s (+41%), prefill unchanged, verify path exact (17*23=391).
+    strata_tier stays at the GGUF-build check (the default): no .strata-tier binary ships on AMD today.
+    With no binary to inspect (engine None) the CUDA-only policy stands."""
+    return (str(backend or "").strip().lower() == "hip" and bool(engine)
+            and engine_reads_qwen4_dflash2(engine, strata_tier=strata_tier))
 
 
 def engine_reads_qwen4_dflash2(exe: str | os.PathLike[str] | None, *, strata_tier: bool = False,
@@ -1050,11 +1062,12 @@ QWEN4_STRATA_CONF = 0.5
 
 def qwen4_hardware_support(backend: str | None, archs: Any = None, model_name: str | None = None, *,
                            engine: str | os.PathLike[str] | None = None, strata_tier: bool | None = None) -> Support:
-    """Can this computer run Qwen4 DFlash2, and what was measured on this card? NVIDIA CUDA sm_75+ with a capable engine only."""
-    if not qwen4_cuda_arch_ok(backend, archs):
-        return Support(False, "none", "")
+    """Can this computer run Qwen4 DFlash2, and what was measured on this card? NVIDIA CUDA sm_75+ with a capable
+    engine, or a HIP engine binary that carries the DF2P loader (qwen4_hip_engine_ok)."""
     tier = is_qwen4_strata_tier(model_name, backend=backend) if strata_tier is None else strata_tier
     exe = installed_qwen4_engine_exe(model_name, backend) if engine is None else engine
+    if not qwen4_cuda_arch_ok(backend, archs) and not qwen4_hip_engine_ok(backend, exe, strata_tier=tier):
+        return Support(False, "none", "")
     if exe is not None and not engine_reads_qwen4_dflash2(exe, strata_tier=tier):
         return Support(False, "none", "")
     arch = first_arch(archs)
@@ -2054,7 +2067,7 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
                 return Decision(asked, "off", QWEN4_PLAIN)
             return Decision(asked, "mtp") if have_mtp else Decision(asked, "off", NONE_HERE)
         tier = is_qwen4_strata_tier(model_name, args=args, backend=backend)
-        if not qwen4_cuda_arch_ok(backend, archs):
+        if not qwen4_cuda_arch_ok(backend, archs) and not qwen4_hip_engine_ok(backend, engine, strata_tier=tier):
             return Decision(asked, "mtp", NOT_THIS_CARD) if have_mtp else Decision(asked, "off", NONE_HERE)
         if not (ENGINE_SERVES_DFLASH2 and engine_reads_qwen4_dflash2(engine, strata_tier=tier)):
             return Decision(asked, "mtp", NOT_SERVED) if have_mtp else Decision(asked, "off", NONE_HERE)
@@ -2316,9 +2329,10 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             cfg["mtp"] = q4_mode == "mtp"
             return Decision(q4_mode, q4_mode)
         form = engine_form(engine)
-        if backend != "cuda" or form == FORM_NONE:
+        df2_ok = backend == "cuda" or qwen4_hip_engine_ok(backend, engine)
+        if not df2_ok or form == FORM_NONE:
             cfg["args"] = strip_draft_flags(args)
-            return Decision("dflash2", "mtp", NOT_THIS_CARD if backend != "cuda" else NOT_SERVED)
+            return Decision("dflash2", "mtp", NOT_SERVED if df2_ok else NOT_THIS_CARD)
         pack = _flag_value(args, "--draft-model")
         head = (cfg.get("env") or {}).get("STRATA_DF2_HEAD", os.getenv("STRATA_DF2_HEAD", ""))
         vocab = None
